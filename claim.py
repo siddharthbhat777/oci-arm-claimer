@@ -6,7 +6,7 @@ ARM_SHAPE = "VM.Standard.A1.Flex"
 AMD_SHAPE = "VM.Standard.E2.1.Micro"
 AMD_TARGETS = [
     ("tradesim-db", "tradesim-db-vnic"),
-    ("tradesim-app-amd", "tradesim-app-amd-vnic"),
+    ("tradesim-app", "tradesim-app-vnic"),
 ]
 
 
@@ -68,7 +68,11 @@ def launch_vm(compute, ad_name, compartment_id, subnet_id, ssh_public_key, displ
 
     try:
         response = compute.launch_instance(oci.core.models.LaunchInstanceDetails(**kwargs))
-        print(f"SUCCESS: Claimed {display_name} ({shape})! Instance OCID: {response.data.id}", flush=True)
+        print(
+            f"ACCEPTED: Launch request for {display_name} ({shape}) accepted (PROVISIONING). "
+            f"Instance OCID: {response.data.id}",
+            flush=True,
+        )
         return True
     except oci.exceptions.ServiceError as e:
         if is_retryable_error(e):
@@ -101,42 +105,61 @@ def main():
     active_arm = [i for i in active if i.shape == ARM_SHAPE]
     active_amd = [i for i in active if i.shape == AMD_SHAPE]
 
-    if len(active_arm) >= 1:
-        print(f"ARM instance already exists: {active_arm[0].display_name} ({active_arm[0].lifecycle_state}).", flush=True)
+    running_arm = [i for i in active_arm if i.lifecycle_state == "RUNNING"]
+    running_amd = [i for i in active_amd if i.lifecycle_state == "RUNNING"]
+
+    if len(running_arm) >= 1:
+        print(f"CONFIRMED RUNNING: ARM instance {running_arm[0].display_name} is live!", flush=True)
+        if active_amd:
+            leftover = ", ".join(i.display_name for i in active_amd)
+            print(f"Note: Existing AMD instance(s) ({leftover}) were kept untouched for manual cleanup.", flush=True)
         set_output("claimed", "true")
+        sys.exit(0)
+
+    if len(running_amd) >= 2:
+        names = ", ".join(i.display_name for i in running_amd)
+        print(f"CONFIRMED RUNNING: Both AMD instances ({names}) are live!", flush=True)
+        set_output("claimed", "true")
+        sys.exit(0)
+
+    if len(active_arm) >= 1:
+        print(
+            f"ARM instance {active_arm[0].display_name} is currently {active_arm[0].lifecycle_state}. "
+            "Waiting for RUNNING before disabling workflow.",
+            flush=True,
+        )
+        set_output("claimed", "false")
         sys.exit(0)
 
     if len(active_amd) >= 2:
-        names = ", ".join(i.display_name for i in active_amd)
-        print(f"2 AMD instances already exist: {names}.", flush=True)
-        set_output("claimed", "true")
+        states = ", ".join(f"{i.display_name}={i.lifecycle_state}" for i in active_amd)
+        print(
+            f"2 AMD instances already exist ({states}). "
+            "Waiting for both to reach RUNNING before disabling workflow.",
+            flush=True,
+        )
+        set_output("claimed", "false")
         sys.exit(0)
 
     ad_name = identity.list_availability_domains(tenancy_id).data[0].name
-    amd_count = len(active_amd)
 
     if run_number % 2 == 0:
-        print(f"Run #{run_number} (even): trying {ARM_SHAPE}...", flush=True)
-        if launch_vm(compute, ad_name, tenancy_id, subnet_id, ssh_public_key, "tradesim-app", "tradesim-app-vnic", ARM_SHAPE):
-            if active_amd:
-                leftover = ", ".join(i.display_name for i in active_amd)
-                print(f"Note: Existing AMD instance(s) ({leftover}) were kept untouched. You can delete them manually.", flush=True)
-            set_output("claimed", "true")
-            sys.exit(0)
+        print(f"Run #{run_number} (even): trying {ARM_SHAPE} (tradesim-app)...", flush=True)
+        launch_vm(compute, ad_name, tenancy_id, subnet_id, ssh_public_key, "tradesim-app", "tradesim-app-vnic", ARM_SHAPE)
     else:
         amd_names = {i.display_name for i in active_amd}
         next_target = next(((d, v) for d, v in AMD_TARGETS if d not in amd_names), None)
         if next_target:
             display_name, vnic_name = next_target
             print(f"Run #{run_number} (odd): trying {AMD_SHAPE} ({display_name})...", flush=True)
-            if launch_vm(compute, ad_name, tenancy_id, subnet_id, ssh_public_key, display_name, vnic_name, AMD_SHAPE):
-                amd_count += 1
-                if amd_count >= 2:
-                    print("SUCCESS: Both AMD Micro instances are now claimed.", flush=True)
-                    set_output("claimed", "true")
-                    sys.exit(0)
+            launch_vm(compute, ad_name, tenancy_id, subnet_id, ssh_public_key, display_name, vnic_name, AMD_SHAPE)
 
-    print(f"Current progress -> ARM: 0/1, AMD: {amd_count}/2. Will retry on next schedule.", flush=True)
+    print(
+        f"Current status -> ARM running: {len(running_arm)}/1 (active: {len(active_arm)}), "
+        f"AMD running: {len(running_amd)}/2 (active: {len(active_amd)}). "
+        "Keeping workflow active until confirmed RUNNING.",
+        flush=True,
+    )
     set_output("claimed", "false")
 
 
