@@ -1,11 +1,9 @@
 import os
 import sys
-import time
 import oci
 
 ARM_SHAPE = "VM.Standard.A1.Flex"
 AMD_SHAPE = "VM.Standard.E2.1.Micro"
-LAUNCH_COOLDOWN_SECONDS = 65
 AMD_TARGETS = [
     ("tradesim-db", "tradesim-db-vnic"),
     ("tradesim-app-amd", "tradesim-app-amd-vnic"),
@@ -84,6 +82,7 @@ def main():
     tenancy_id = os.environ["OCI_TENANCY_OCID"].strip()
     subnet_id = os.environ["OCI_SUBNET_OCID"].strip()
     ssh_public_key = os.environ["SSH_PUBLIC_KEY"].strip()
+    run_number = int(os.environ.get("GITHUB_RUN_NUMBER", "0"))
 
     config = {
         "user": os.environ["OCI_USER_OCID"].strip(),
@@ -114,40 +113,28 @@ def main():
         sys.exit(0)
 
     ad_name = identity.list_availability_domains(tenancy_id).data[0].name
-
-    if launch_vm(compute, ad_name, tenancy_id, subnet_id, ssh_public_key, "tradesim-app", "tradesim-app-vnic", ARM_SHAPE):
-        if active_amd:
-            leftover = ", ".join(i.display_name for i in active_amd)
-            print(f"Note: Existing AMD instance(s) ({leftover}) were kept untouched. You can delete them manually.", flush=True)
-        set_output("claimed", "true")
-        sys.exit(0)
-
-    print(f"Waiting {LAUNCH_COOLDOWN_SECONDS}s before trying {AMD_SHAPE} to avoid OCI rate limits...", flush=True)
-    time.sleep(LAUNCH_COOLDOWN_SECONDS)
-
-    amd_names = {i.display_name for i in active_amd}
     amd_count = len(active_amd)
 
-    for display_name, vnic_name in AMD_TARGETS:
-        if amd_count >= 2:
-            break
-        if display_name in amd_names:
-            continue
-
-        claimed_amd = launch_vm(
-            compute, ad_name, tenancy_id, subnet_id, ssh_public_key, display_name, vnic_name, AMD_SHAPE
-        )
-        if claimed_amd:
-            amd_count += 1
-            amd_names.add(display_name)
-            if amd_count >= 2:
-                print("SUCCESS: Both AMD Micro instances are now claimed.", flush=True)
-                set_output("claimed", "true")
-                sys.exit(0)
-            print(f"Claimed 1 of 2 AMD instances. Waiting {LAUNCH_COOLDOWN_SECONDS}s before trying the second AMD instance...", flush=True)
-            time.sleep(LAUNCH_COOLDOWN_SECONDS)
-        else:
-            break
+    if run_number % 2 == 0:
+        print(f"Run #{run_number} (even): trying {ARM_SHAPE}...", flush=True)
+        if launch_vm(compute, ad_name, tenancy_id, subnet_id, ssh_public_key, "tradesim-app", "tradesim-app-vnic", ARM_SHAPE):
+            if active_amd:
+                leftover = ", ".join(i.display_name for i in active_amd)
+                print(f"Note: Existing AMD instance(s) ({leftover}) were kept untouched. You can delete them manually.", flush=True)
+            set_output("claimed", "true")
+            sys.exit(0)
+    else:
+        amd_names = {i.display_name for i in active_amd}
+        next_target = next(((d, v) for d, v in AMD_TARGETS if d not in amd_names), None)
+        if next_target:
+            display_name, vnic_name = next_target
+            print(f"Run #{run_number} (odd): trying {AMD_SHAPE} ({display_name})...", flush=True)
+            if launch_vm(compute, ad_name, tenancy_id, subnet_id, ssh_public_key, display_name, vnic_name, AMD_SHAPE):
+                amd_count += 1
+                if amd_count >= 2:
+                    print("SUCCESS: Both AMD Micro instances are now claimed.", flush=True)
+                    set_output("claimed", "true")
+                    sys.exit(0)
 
     print(f"Current progress -> ARM: 0/1, AMD: {amd_count}/2. Will retry on next schedule.", flush=True)
     set_output("claimed", "false")
